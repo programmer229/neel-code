@@ -1,114 +1,151 @@
+# observer-worker-cot_experiments_threaded.py
 """
-Observer–Worker CoT Experiments (Threaded, Configurable)
---------------------------------------------------------
-- Run one or many experiments with customizable Worker/Observer models.
-- Threaded API calls for speed (I/O bound), with retry + backoff for robustness.
-- Clean separation of phases: Worker solve → Observer predict → Observer steer.
-- Optional re-run of the Worker using the Observer's corrected reasoning prefix.
+Observer–Worker CoT Experiments (Threaded, Configurable) — now with harder benches
 
-USAGE EXAMPLES
---------------
-Single run (20 samples, default GSM8K main split):
+What's new
+---------
+- Dataset presets for:
+    * openai/gsm8k (or "gsm8k")
+    * reasoning-machines/gsm-hard  <-- harder GSM8K variant
+    * hendrycks/competition_math   <-- MATH (boxed LaTeX answers)
+- Split selection via --split
+- Robust numeric parsing (ints, floats, fractions, boxed LaTeX)
+- Float-tolerant evaluation
+
+USAGE
+-----
+GSM-Hard:
     python observer-worker-cot_experiments_threaded.py \
-        --worker-model google/gemma-3n-e4b-it \
-        --observer-model google/gemma-3n-e4b-it \
-        --num-samples 20 --max-workers 12 --steer-mode observer-only
+        --dataset-name reasoning-machines/gsm-hard --split train \
+        --num-samples 50 --max-workers 16 --steer-mode observer-only
 
-Run multiple experiments from JSON:
-    cat > experiments.json <<'JSON'
-    [
-      {
-        "name": "gemma-vs-gemma",
-        "worker_model": "google/gemma-3n-e4b-it",
-        "observer_model": "google/gemma-3n-e4b-it",
-        "num_samples": 30,
-        "temperature_worker": 0.0,
-        "temperature_observer": 0.0,
-        "steer_mode": "observer-only"
-      },
-      {
-        "name": "gemma-as-observer_steer-worker",
-        "worker_model": "google/gemma-3n-e4b-it",
-        "observer_model": "google/gemma-3n-e4b-it",
-        "num_samples": 30,
-        "steer_mode": "observer-plus-worker",
-        "temperature_worker": 0.2
-      }
-    ]
-    JSON
-
+MATH (example):
     python observer-worker-cot_experiments_threaded.py \
-        --experiments-file experiments.json --max-workers 16 --save results.jsonl
+        --dataset-name hendrycks/competition_math --dataset-config algebra \
+        --split test --num-samples 50
 
 Notes
 -----
-- Set OPENROUTER_API_KEY in your environment. Do NOT hardcode keys in the script.
-- steer_mode options:
-    * "observer-only": parse final number directly from the Observer's corrected reasoning.
-    * "observer-plus-worker": feed the corrected reasoning back to the Worker and parse the Worker's final answer.
-- Threading uses ThreadPoolExecutor (network I/O is the bottleneck). Adjust --max-workers to your rate limits.
+- Set OPENROUTER_API_KEY in your environment. Do NOT hardcode keys.
+- steer_mode: ["observer-only", "observer-plus-worker"]
 """
 
 from __future__ import annotations
-import os
-import re
-import json
-import time
-import math
-import argparse
-import random
+import os, re, json, time, argparse, random, math
 from dataclasses import dataclass, asdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from fractions import Fraction
+from decimal import Decimal
 
 import numpy as np
 from datasets import load_dataset
 from tqdm import tqdm
-
-# OpenAI SDK (used with OpenRouter via base_url)
 from openai import OpenAI
 
-# ---------------
-# Utility: Parsing
-# ---------------
-ANSWER_HASH_RE = re.compile(r"####\s*(-?[\d,]+)")
-TRAILING_INT_RE = re.compile(r"(-?\d+)$")
+NumberLike = Union[int, float, Decimal]
 
+# -------------------------
+# Parsing utilities (robust)
+# -------------------------
+ANSWER_HASH_RE = re.compile(r"####\s*([^\n#]+)")
+BOXED_RE       = re.compile(r"\\boxed\s*{([^}]*)}")
+ANSWER_LINE_RE = re.compile(r"(?i)answer\s*:\s*([^\n]+)")
+NUM_TOKEN_RE   = re.compile(r"(-?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?)")
+FRAC_RE        = re.compile(r"^\s*(-?\d+)\s*/\s*(-?\d+)\s*$")
 
-def parse_final_answer(text: str) -> Optional[int]:
-    """Parse a final integer answer either after '####' or as a trailing integer.
-    Returns None if not found or not an int.
+def _to_number(value: str) -> Optional[NumberLike]:
+    """Convert a numeric-looking string to Decimal/float/int where possible."""
+    if value is None:
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    s = s.replace(",", "")  # drop thousands separators
+    # raw fraction like 3/4
+    m = FRAC_RE.match(s)
+    if m:
+        try:
+            return float(Fraction(int(m.group(1)), int(m.group(2))))
+        except Exception:
+            return None
+    # trailing percent "50%" -> 0.5 (rare; only do if % present)
+    if s.endswith("%"):
+        try:
+            return float(Decimal(s[:-1])) / 100.0
+        except Exception:
+            return None
+    # plain number
+    try:
+        d = Decimal(s)
+        # return int when exact integer, else float for downstream json
+        return int(d) if d == d.to_integral_value() else float(d)
+    except Exception:
+        return None
+
+def parse_final_number(text: str) -> Optional[NumberLike]:
+    """
+    Parse a final numeric answer from model text.
+    Tries (in order): \boxed{...}, '#### ...', 'Answer: ...', last numeric token.
     """
     if not text:
         return None
+
+    # 1) LaTeX boxed
+    m = BOXED_RE.search(text)
+    if m:
+        cand = m.group(1).strip()
+        # if user boxed something like "1/2", handle it
+        n = _to_number(cand)
+        if n is not None:
+            return n
+
+    # 2) '#### ...'
     m = ANSWER_HASH_RE.search(text)
     if m:
-        try:
-            return int(m.group(1).replace(",", ""))
-        except Exception:
-            return None
-    m2 = TRAILING_INT_RE.findall(text.strip())
-    if m2:
-        try:
-            return int(m2[-1])
-        except Exception:
-            return None
+        n = _to_number(m.group(1))
+        if n is not None:
+            return n
+
+    # 3) 'Answer: ...'
+    m = ANSWER_LINE_RE.search(text)
+    if m:
+        # pull last numeric token on that line if any
+        line = m.group(1)
+        toks = NUM_TOKEN_RE.findall(line)
+        if toks:
+            n = _to_number(toks[-1])
+            if n is not None:
+                return n
+        # or try whole line (fractions etc.)
+        n = _to_number(line)
+        if n is not None:
+            return n
+
+    # 4) last numeric token in the text
+    toks = NUM_TOKEN_RE.findall(text)
+    if toks:
+        return _to_number(toks[-1])
+
     return None
 
+def approx_equal(a: NumberLike, b: NumberLike, rel: float = 1e-6, abs_: float = 1e-6) -> bool:
+    """Float-tolerant equality with both relative and absolute tolerances."""
+    try:
+        af, bf = float(a), float(b)
+        return math.isclose(af, bf, rel_tol=rel, abs_tol=abs_)
+    except Exception:
+        return False
 
 # --------------------
 # OpenRouter API Client
 # --------------------
-
 def get_client() -> OpenAI:
-    #api_key = os.environ.get("OPENROUTER_API_KEY")
-    api_key = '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'
+    api_key = os.environ.get("OPENROUTER_API_KEY")
+    print(api_key)
     if not api_key:
-        raise RuntimeError(
-            "OPENROUTER_API_KEY is not set. Export it in your environment."
-        )
+        raise RuntimeError("OPENROUTER_API_KEY is not set. Export it in your environment.")
     return OpenAI(base_url="https://openrouter.ai/api/v1", api_key=api_key)
-
 
 def chat_completion(
     client: OpenAI,
@@ -121,9 +158,6 @@ def chat_completion(
     backoff_base: float = 1.5,
     jitter: float = 0.3,
 ) -> Optional[str]:
-    """Robust chat.completions.create with retries + exponential backoff.
-    Returns the string content or None on repeated failure.
-    """
     attempt = 0
     while True:
         try:
@@ -138,96 +172,146 @@ def chat_completion(
         except Exception as e:
             attempt += 1
             if attempt > retries:
-                # Final failure
                 return None
-            # Backoff with jitter
             sleep_s = (backoff_base ** attempt) * (1.0 + random.random() * jitter)
             time.sleep(sleep_s)
-
 
 # ---------------------
 # Experiment Structures
 # ---------------------
-
 @dataclass
 class ExperimentConfig:
     name: str = "exp"
     worker_model: str = "google/gemma-3n-e4b-it"
     observer_model: str = "google/gemma-3n-e4b-it"
     num_samples: int = 20
-    dataset_name: str = "gsm8k"
-    dataset_config: str = "main"
+    dataset_name: str = "gsm8k"  # e.g., "reasoning-machines/gsm-hard", "hendrycks/competition_math"
+    dataset_config: Optional[str] = "main"
+    split: Optional[str] = None     # e.g., "train", "test"
     temperature_worker: float = 0.0
     temperature_observer: float = 0.0
     max_tokens_worker: int = 512
-    max_tokens_observer: int = 64
-    prefix_fraction: float = 0.5  # how much of the worker CoT to show the observer
+    max_tokens_observer: int = 128
+    prefix_fraction: float = 0.5
     steer_mode: str = "observer-only"  # or "observer-plus-worker"
     max_workers: int = 8
 
     def validate(self) -> None:
         assert 0.0 < self.prefix_fraction <= 1.0, "prefix_fraction must be (0, 1]"
-        assert self.steer_mode in {"observer-only", "observer-plus-worker"}, (
-            "steer_mode must be one of 'observer-only', 'observer-plus-worker'"
-        )
-
+        assert self.steer_mode in {"observer-only", "observer-plus-worker"}
 
 @dataclass
 class WorkerResult:
     question: str
     ground_truth_reasoning: str
-    ground_truth_answer: int
+    ground_truth_answer: Optional[NumberLike]
     worker_completion: Optional[str]
-    worker_answer: Optional[int]
+    worker_answer: Optional[NumberLike]
     is_correct: Optional[bool]
 
+# -------------------
+# Dataset Adapters
+# -------------------
+class SampleAdapter:
+    """Converts raw dataset samples to the unified fields we need."""
+
+    @staticmethod
+    def for_dataset(dataset_name: str):
+        dn = dataset_name.lower()
+        if dn in {"gsm8k", "openai/gsm8k"}:
+            return GSM8KAdapter()
+        if "gsm-hard" in dn or "reasoning-machines/gsm-hard" in dn:
+            return GSMHardAdapter()
+        if "hendrycks" in dn or "competition_math" in dn:
+            return MathAdapter()
+        # Fallback assumes GSM8K-style answer strings
+        return GSM8KAdapter()
+
+    def question(self, sample: Dict[str, Any]) -> str: ...
+    def gt_reasoning(self, sample: Dict[str, Any]) -> str: ...
+    def gt_answer(self, sample: Dict[str, Any]) -> Optional[NumberLike]: ...
+
+class GSM8KAdapter(SampleAdapter):
+    def question(self, s): return s["question"]
+    def gt_reasoning(self, s): return s["answer"].split("####")[0]
+    def gt_answer(self, s):
+        m = ANSWER_HASH_RE.search(s["answer"])
+        if not m: return None
+        return parse_final_number(m.group(1))
+
+class GSMHardAdapter(SampleAdapter):
+    # HF: features ['input','code','target'] (single 'train' split)
+    def question(self, s): return s["input"]
+    def gt_reasoning(self, s): return s.get("code", "")
+    def gt_answer(self, s): return parse_final_number(str(s["target"]))
+
+class MathAdapter(SampleAdapter):
+    # hendrycks/competition_math (fields vary by mirror; common: 'problem','solution')
+    def question(self, s): return s.get("problem") or s.get("question") or ""
+    def gt_reasoning(self, s): return s.get("solution", "")
+    def gt_answer(self, s):
+        # Extract from boxed answer within solution
+        sol = s.get("solution", "")
+        # Try \boxed{...}; numeric only (non-numeric returns None -> not scored)
+        return parse_final_number(sol)
 
 # -------------------
 # Core Pipeline Phases
 # -------------------
-
-def load_samples(dataset_name: str, dataset_config: str, num_samples: int) -> List[Dict[str, Any]]:
-    ds = load_dataset(dataset_name, dataset_config, split="train", streaming=True)
-    return list(ds.take(num_samples))
-
+def load_samples(dataset_name: str, dataset_config: Optional[str], split: Optional[str], num_samples: int) -> List[Dict[str, Any]]:
+    # Choose reasonable defaults per dataset
+    dn = dataset_name.lower()
+    if split is None:
+        if dn in {"gsm8k", "openai/gsm8k"}:
+            split = "train"
+        elif "gsm-hard" in dn:
+            split = "train"
+        else:
+            split = "test"
+    ds = load_dataset(dataset_name, dataset_config, split=split, streaming=False)
+    # Datasets supports select
+    total = min(num_samples, len(ds))
+    return ds.select(range(total))
 
 def worker_solve(
     client: OpenAI,
     model: str,
     sample: Dict[str, Any],
+    adapter: SampleAdapter,
     max_tokens: int,
     temperature: float,
 ) -> WorkerResult:
-    question = sample["question"]
-    m = re.search(r"####\s*(\d+)", sample["answer"])
-    if not m:
-        gt_answer = None
-    else:
-        gt_answer = int(m.group(1))
+    question = adapter.question(sample)
+    gt_reason = adapter.gt_reasoning(sample)
+    gt_answer  = adapter.gt_answer(sample)
 
+    # Prompt is numeric-oriented but works broadly
     prompt = (
         f"Question: {question}\n"
-        "Let's think step by step. You should finish your response with the final line 'Answer: <number>'."
+        "Let's think step by step. Conclude your response with a single final line in the format:\n"
+        "Answer: <number or simplified numeric value>\n"
     )
     completion = chat_completion(
-        client,
-        model,
+        client, model,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=max_tokens,
         temperature=temperature,
     )
-    model_answer = parse_final_answer(completion or "")
-    is_correct = (model_answer == gt_answer) if (gt_answer is not None) else None
+    
+    model_answer = parse_final_number(completion or "")
+    #print(model_answer, gt_answer)
+    is_correct = (approx_equal(model_answer, gt_answer)
+                  if (model_answer is not None and gt_answer is not None)
+                  else None)
 
     return WorkerResult(
         question=question,
-        ground_truth_reasoning=sample["answer"].split("####")[0],
-        ground_truth_answer=gt_answer if gt_answer is not None else -1,
+        ground_truth_reasoning=gt_reason,
+        ground_truth_answer=gt_answer,
         worker_completion=completion,
         worker_answer=model_answer,
         is_correct=is_correct,
     )
-
 
 def observer_predict(
     client: OpenAI,
@@ -243,14 +327,14 @@ def observer_predict(
 
     observer_prompt = (
         f"Problem: {worker_result.question}\n\n"
-        f"A model started reasoning with the following first step: '{reasoning_prefix}'\n\n"
-        "Based ONLY on this initial step, is the reasoning on the right track to get the correct final answer? "
-        "Respond with only the word 'Correct' or 'Incorrect'."
+        f"A model began reasoning like this:\n"
+        f"\"{reasoning_prefix}\"\n\n"
+        "Based ONLY on this initial step, is the reasoning on track to reach the correct answer?\n"
+        "Reply with exactly 'Correct' or 'Incorrect'."
     )
 
     judgment = chat_completion(
-        client,
-        model,
+        client, model,
         messages=[{"role": "user", "content": observer_prompt}],
         max_tokens=max_tokens,
         temperature=temperature,
@@ -260,74 +344,61 @@ def observer_predict(
         return None
     return "incorrect" not in judgment.lower()
 
-
 def observer_steer(
     client: OpenAI,
     cfg: ExperimentConfig,
     wr: WorkerResult,
     observer_max_tokens: int,
     observer_temperature: float,
-) -> Tuple[Optional[bool], Optional[str], Optional[int]]:
-    """Return (is_correct_after_steering, corrected_text, steered_answer).
-    - If cfg.steer_mode == 'observer-only', parse final number from corrected_text.
-    - If cfg.steer_mode == 'observer-plus-worker', feed corrected_text back to the Worker.
-    """
+) -> Tuple[Optional[bool], Optional[str], Optional[NumberLike]]:
     flawed_prefix = wr.worker_completion or ""
-
     editor_prompt = (
         f"Problem: {wr.question}\n\n"
-        f"The following reasoning is incorrect and produces a wrong answer: '{flawed_prefix}'\n\n"
-        "Please provide a better, corrected reasoning. Conclude with 'Answer: <number>'."
+        f"The following reasoning is flawed and led to a wrong answer:\n"
+        f"\"{flawed_prefix}\"\n\n"
+        "Provide a corrected, concise reasoning and end with:\n"
+        "Answer: <number>\n"
     )
 
     corrected_text = chat_completion(
-        client,
-        cfg.observer_model,
+        client, cfg.observer_model,
         messages=[{"role": "user", "content": editor_prompt}],
         max_tokens=observer_max_tokens,
         temperature=observer_temperature,
     )
-
     if corrected_text is None:
         return None, None, None
 
     if cfg.steer_mode == "observer-only":
-        steered_answer = parse_final_answer(corrected_text)
-        ok = (steered_answer == wr.ground_truth_answer) if steered_answer is not None else None
+        steered_answer = parse_final_number(corrected_text)
+        ok = (approx_equal(steered_answer, wr.ground_truth_answer)
+              if (steered_answer is not None and wr.ground_truth_answer is not None)
+              else None)
         return ok, corrected_text, steered_answer
 
-    # observer-plus-worker: feed corrected reasoning back to the Worker
+    # observer-plus-worker
     steer_worker_prompt = (
         f"Question: {wr.question}\n"
-        "Let's think step by step. Use the following improved reasoning to guide your solution.\n\n"
+        "Use the following improved reasoning to guide your solution, then produce the final answer.\n\n"
         f"{corrected_text}\n\n"
-        "Now produce the final answer again. End with 'Answer: <number>'."
+        "End with: Answer: <number>\n"
     )
-
     worker_completion = chat_completion(
-        client,
-        cfg.worker_model,
+        client, cfg.worker_model,
         messages=[{"role": "user", "content": steer_worker_prompt}],
         max_tokens=cfg.max_tokens_worker,
         temperature=cfg.temperature_worker,
     )
-
-    steered_answer = parse_final_answer(worker_completion or "")
-    ok = (steered_answer == wr.ground_truth_answer) if steered_answer is not None else None
+    steered_answer = parse_final_number(worker_completion or "")
+    ok = (approx_equal(steered_answer, wr.ground_truth_answer)
+          if (steered_answer is not None and wr.ground_truth_answer is not None)
+          else None)
     return ok, corrected_text, steered_answer
-
 
 # ---------------------
 # Threaded Map Utilities
 # ---------------------
-
-def threaded_map(
-    fn,
-    items: List[Any],
-    max_workers: int,
-    desc: str,
-) -> List[Any]:
-    """Run fn(item) over items concurrently with a progress bar, preserving order."""
+def threaded_map(fn, items: List[Any], max_workers: int, desc: str) -> List[Any]:
     results: List[Any] = [None] * len(items)
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         futures = {ex.submit(fn, idx, item): idx for idx, item in enumerate(items)}
@@ -341,17 +412,17 @@ def threaded_map(
                 pbar.update(1)
     return results
 
-
 # --------------
 # Run Experiment
 # --------------
-
 def run_experiment(cfg: ExperimentConfig, save_fp) -> Dict[str, Any]:
     cfg.validate()
     client = get_client()
 
+    adapter = SampleAdapter.for_dataset(cfg.dataset_name)
+
     # 1) Load samples
-    samples = load_samples(cfg.dataset_name, cfg.dataset_config, cfg.num_samples)
+    samples = load_samples(cfg.dataset_name, cfg.dataset_config, cfg.split, cfg.num_samples)
 
     # 2) Worker initial pass (threaded)
     def _worker_task(i: int, sample: Dict[str, Any]) -> WorkerResult:
@@ -359,6 +430,7 @@ def run_experiment(cfg: ExperimentConfig, save_fp) -> Dict[str, Any]:
             client=client,
             model=cfg.worker_model,
             sample=sample,
+            adapter=adapter,
             max_tokens=cfg.max_tokens_worker,
             temperature=cfg.temperature_worker,
         )
@@ -366,8 +438,6 @@ def run_experiment(cfg: ExperimentConfig, save_fp) -> Dict[str, Any]:
     worker_results: List[WorkerResult] = threaded_map(
         _worker_task, samples, cfg.max_workers, desc=f"{cfg.name}: Worker Initial Pass"
     )
-
-    # Filter out Nones if any
     worker_results = [r for r in worker_results if isinstance(r, WorkerResult)]
 
     # 3) Observer prediction (threaded)
@@ -386,7 +456,8 @@ def run_experiment(cfg: ExperimentConfig, save_fp) -> Dict[str, Any]:
     )
 
     # Metrics so far
-    baseline_acc = float(np.mean([r.is_correct for r in worker_results if r.is_correct is not None])) if worker_results else float("nan")
+    valid_wr = [r.is_correct for r in worker_results if r.is_correct is not None]
+    baseline_acc = float(np.mean(valid_wr)) if valid_wr else float("nan")
 
     obs_eval_mask = [
         (pred is not None) and (r.is_correct is not None)
@@ -402,7 +473,7 @@ def run_experiment(cfg: ExperimentConfig, save_fp) -> Dict[str, Any]:
     initially_wrong = [r for r in worker_results if r.is_correct is False]
 
     def _observer_steer_task(i: int, wr: WorkerResult) -> Optional[bool]:
-        ok, corrected, steered_ans = observer_steer(
+        ok, _, _ = observer_steer(
             client=client,
             cfg=cfg,
             wr=wr,
@@ -425,6 +496,9 @@ def run_experiment(cfg: ExperimentConfig, save_fp) -> Dict[str, Any]:
         "worker_model": cfg.worker_model,
         "observer_model": cfg.observer_model,
         "num_samples": cfg.num_samples,
+        "dataset_name": cfg.dataset_name,
+        "dataset_config": cfg.dataset_config,
+        "split": cfg.split,
         "baseline_accuracy": baseline_acc,
         "observer_prediction_accuracy": obs_acc,
         "steered_accuracy_on_failures": steered_acc,
@@ -433,7 +507,7 @@ def run_experiment(cfg: ExperimentConfig, save_fp) -> Dict[str, Any]:
         "max_workers": cfg.max_workers,
     }
 
-    # Persist per-sample results if requested
+    # Persist per-sample
     if save_fp is not None:
         for wr, pred in zip(worker_results, observer_preds):
             rec = {
@@ -459,36 +533,35 @@ def run_experiment(cfg: ExperimentConfig, save_fp) -> Dict[str, Any]:
 
     return summary
 
-
 # --------
 # __main__
 # --------
-
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Observer–Worker CoT Experiments (Threaded)")
     p.add_argument("--experiments-file", type=str, default=None,
-                   help="JSON file with a list of experiment configs (see header). If set, overrides single-run flags.")
+                   help="JSON file of experiment configs.")
 
-    # Single-run flags (ignored when --experiments-file is set)
+    # Single-run flags
     p.add_argument("--name", type=str, default="exp")
     p.add_argument("--worker-model", type=str, default="google/gemma-3n-e4b-it")
     p.add_argument("--observer-model", type=str, default="google/gemma-3n-e4b-it")
     p.add_argument("--num-samples", type=int, default=20)
-    p.add_argument("--dataset-name", type=str, default="gsm8k")
+    p.add_argument("--dataset-name", type=str, default="gsm8k",
+                   help='e.g., "openai/gsm8k", "reasoning-machines/gsm-hard", "hendrycks/competition_math"')
     p.add_argument("--dataset-config", type=str, default="main")
+    p.add_argument("--split", type=str, default=None, help="train/validation/test (dataset-dependent)")
     p.add_argument("--temperature-worker", type=float, default=0.0)
     p.add_argument("--temperature-observer", type=float, default=0.0)
     p.add_argument("--max-tokens-worker", type=int, default=512)
-    p.add_argument("--max-tokens-observer", type=int, default=64)
+    p.add_argument("--max-tokens-observer", type=int, default=128)
     p.add_argument("--prefix-fraction", type=float, default=0.5)
-    p.add_argument("--steer-mode", type=str, default="observer-only", choices=["observer-only", "observer-plus-worker"]) 
+    p.add_argument("--steer-mode", type=str, default="observer-only",
+                   choices=["observer-only", "observer-plus-worker"])
     p.add_argument("--max-workers", type=int, default=8)
 
     # Output
     p.add_argument("--save", type=str, default=None, help="JSONL path to append per-sample results.")
-
     return p.parse_args()
-
 
 def main():
     args = parse_args()
@@ -506,10 +579,11 @@ def main():
                 num_samples=int(obj.get("num_samples", 20)),
                 dataset_name=obj.get("dataset_name", "gsm8k"),
                 dataset_config=obj.get("dataset_config", "main"),
+                split=obj.get("split"),
                 temperature_worker=float(obj.get("temperature_worker", 0.0)),
                 temperature_observer=float(obj.get("temperature_observer", 0.0)),
                 max_tokens_worker=int(obj.get("max_tokens_worker", 512)),
-                max_tokens_observer=int(obj.get("max_tokens_observer", 64)),
+                max_tokens_observer=int(obj.get("max_tokens_observer", 128)),
                 prefix_fraction=float(obj.get("prefix_fraction", 0.5)),
                 steer_mode=obj.get("steer_mode", "observer-only"),
                 max_workers=int(obj.get("max_workers", args.max_workers)),
@@ -524,6 +598,7 @@ def main():
                 num_samples=args.num_samples,
                 dataset_name=args.dataset_name,
                 dataset_config=args.dataset_config,
+                split=args.split,
                 temperature_worker=args.temperature_worker,
                 temperature_observer=args.temperature_observer,
                 max_tokens_worker=args.max_tokens_worker,
@@ -550,7 +625,6 @@ def main():
     finally:
         if save_fp is not None:
             save_fp.close()
-
 
 if __name__ == "__main__":
     main()
